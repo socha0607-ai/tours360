@@ -54,6 +54,10 @@ func main() {
 
 	mux := http.NewServeMux()
 
+	// Health check & WhatsApp Cloud API AI Booking Bot
+	mux.HandleFunc("/health", handleHealth)
+	mux.HandleFunc("/whatsapp-webhook", handleWhatsAppWebhook)
+
 	// Kill-switch status and dynamic config endpoints
 	mux.HandleFunc("/api/status", handlePublicStatus)
 	mux.HandleFunc("/api/admin/projects", handleAdminList)
