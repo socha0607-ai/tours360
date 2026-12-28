@@ -55,7 +55,7 @@ var (
 	waSessions   = make(map[string]*userSession)
 
 	// Package-level endpoints so tests can override with httptest servers.
-	geminiEndpointBase = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+	geminiEndpointBase = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
 	waGraphAPIBase     = "https://graph.facebook.com/v21.0"
 	telegramAPIBase    = "https://api.telegram.org"
 
