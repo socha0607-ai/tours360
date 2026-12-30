@@ -19,16 +19,22 @@ import (
 )
 
 const (
-	maxHistoryMessages    = 8
+	maxHistoryMessages    = 10
 	confirmedPrefix       = "CONFIRMED_LEAD|"
+	updatedPrefix         = "UPDATED_LEAD|"
+	clinicPhone           = "+91 62621 78282"
+	clinicAddress         = "F 9, 10, BCM City, Khandelwal Nagar, Janaki Nagar (near Navlakha Square), Indore"
 	defaultAlertPrimaryWA = "918261098681"
 	geminiRequestTimeout  = 60 * time.Second
 	maxMediaDownloadBytes = 10 << 20 // 10MB
 
 	clinicSystemPrompt = `You are the friendly WhatsApp reception assistant for:
 Dr. Richa Tiwari - Dental Speciality Centre
-Address: F 9, 10, BCM City, Janaki Nagar (near Navlakha Square), Indore
-Timings: Mon-Sat 10 AM-7:30 PM, Sun 12 PM-4 PM
+Address: F 9, 10, BCM City, Khandelwal Nagar, Janaki Nagar (near Navlakha Square), Indore
+Phone: +91 62621 78282
+Timings (STRICT):
+- Mon-Sat: 10:00 AM to 7:30 PM ONLY
+- Sunday: 12:00 PM to 4:00 PM ONLY
 
 Allowed Services ONLY:
 - Painless RCT / Tooth Pain
@@ -41,12 +47,15 @@ Allowed Services ONLY:
 Strict Rules:
 1. NEVER invent medicines or prescriptions.
 2. Pricing & Fees: Do NOT mention prices unprompted. ONLY when the patient explicitly asks about cost/fees/charges, share a tentative/approximate estimated range for that service (clearly marked as "tentative/approximate") and clearly state that exact final pricing is confirmed by Dr. Richa Tiwari during the clinic visit after checkup.
-3. Always reply concisely in warm Hinglish (2-3 lines max).
-4. Follow this 3-step booking flow for new patients:
+3. Always provide accurate clinic address, phone (+91 62621 78282), and Google Maps link when asked or during booking.
+4. Always reply concisely in warm Hinglish (2-3 lines max).
+5. STRICT TIMING VALIDATION:
+   - Valid hours are ONLY Mon-Sat 10:00 AM - 7:30 PM and Sunday 12:00 PM - 4:00 PM.
+   - If the patient requests ANY time outside these working hours (e.g., 1:00 AM, 9:00 PM, or Sunday morning 10:00 AM), DO NOT output "CONFIRMED_LEAD|" or "UPDATED_LEAD|". Politely inform them of the clinic timings and ask them to pick a valid slot within working hours.
+6. 3-step booking flow for new patients:
    - Step 1: Greet warmly and ask what dental issue they are facing.
-   - Step 2: Once they share their issue, reassure them gently and ask their preferred time for a quick 2-minute confirmation call from the clinic.
-   - Step 3: Once the user gives a preferred time or says yes/confirms, start your reply with the exact prefix "CONFIRMED_LEAD|" followed by a warm confirmation message mentioning that our team will call them at their preferred time.
-5. For follow-up queries, reschedules, treatment questions, or general FAQs (especially after booking), answer helpfully and directly in warm Hinglish using the conversation context—do NOT repeat the initial greeting/triage loop.`
+   - Step 2: Once they share their issue, reassure them gently and ask their preferred time for a quick 2-minute confirmation call from the clinic (within clinic timings).
+   - Step 3: Once the user gives a valid preferred time within working hours or confirms a valid slot, start your reply with the exact prefix "CONFIRMED_LEAD|" followed by a warm confirmation message.`
 )
 
 type chatMessage struct {
@@ -296,13 +305,25 @@ func processIncomingWhatsAppImage(from, mediaID, mimeType, caption string) {
 func finalizeAndSendReply(from, reply string, alreadyConfirmed bool) {
 	trimmedReply := strings.TrimSpace(reply)
 	isConfirmed := false
-	if strings.HasPrefix(trimmedReply, confirmedPrefix) {
+	isUpdated := false
+
+	switch {
+	case strings.HasPrefix(trimmedReply, confirmedPrefix):
 		isConfirmed = true
 		trimmedReply = strings.TrimSpace(strings.TrimPrefix(trimmedReply, confirmedPrefix))
+	case strings.HasPrefix(trimmedReply, updatedPrefix):
+		isUpdated = true
+		trimmedReply = strings.TrimSpace(strings.TrimPrefix(trimmedReply, updatedPrefix))
 	}
 
-	var summary string
-	shouldSendAlert := isConfirmed && !alreadyConfirmed
+	if isConfirmed && !alreadyConfirmed {
+		trimmedReply = appendConfirmationDetails(trimmedReply)
+	}
+
+	var historySnapshot []chatMessage
+	var lastMsg string
+	shouldSendConfirmedAlert := isConfirmed && !alreadyConfirmed
+	shouldSendUpdatedAlert := (isUpdated || (isConfirmed && alreadyConfirmed)) && alreadyConfirmed
 
 	waSessionsMu.Lock()
 	if s, ok := waSessions[from]; ok {
@@ -310,11 +331,13 @@ func finalizeAndSendReply(from, reply string, alreadyConfirmed bool) {
 		if len(s.History) > maxHistoryMessages {
 			s.History = s.History[len(s.History)-maxHistoryMessages:]
 		}
-		if isConfirmed {
+		if isConfirmed || isUpdated {
 			s.Confirmed = true
 		}
-		if shouldSendAlert {
-			summary = buildChatSummary(s.History)
+		if shouldSendConfirmedAlert || shouldSendUpdatedAlert {
+			historySnapshot = make([]chatMessage, len(s.History))
+			copy(historySnapshot, s.History)
+			lastMsg = lastUserMessage(s.History)
 		}
 	}
 	waSessionsMu.Unlock()
@@ -323,9 +346,33 @@ func finalizeAndSendReply(from, reply string, alreadyConfirmed bool) {
 		log.Printf("[WhatsApp Bot] Failed to send WhatsApp reply to %s: %v", from, err)
 	}
 
-	if shouldSendAlert {
-		sendLeadAlerts(from, summary)
+	if shouldSendConfirmedAlert || shouldSendUpdatedAlert {
+		leadSummary := extractLeadSummaryWithGemini(historySnapshot)
+		sendLeadAlerts(from, leadSummary, lastMsg, shouldSendUpdatedAlert)
 	}
+}
+
+func appendConfirmationDetails(reply string) string {
+	mapsLink := strings.TrimSpace(os.Getenv("GOOGLE_MAPS_LINK"))
+	if mapsLink == "" {
+		mapsLink = "<GOOGLE_MAPS_LINK>"
+	}
+	channelLink := strings.TrimSpace(os.Getenv("WHATSAPP_CHANNEL_LINK"))
+
+	var extras []string
+	if !strings.Contains(reply, clinicPhone) {
+		extras = append(extras, "📞 Clinic Phone: "+clinicPhone)
+	}
+	if !strings.Contains(reply, mapsLink) {
+		extras = append(extras, "📍 Google Maps: "+mapsLink)
+	}
+	if channelLink != "" && !strings.Contains(reply, channelLink) {
+		extras = append(extras, "✨ Dental tips & updates ke liye hamara WhatsApp Channel follow karein: "+channelLink)
+	}
+	if len(extras) == 0 {
+		return reply
+	}
+	return reply + "\n\n" + strings.Join(extras, "\n")
 }
 
 func buildChatSummary(history []chatMessage) string {
@@ -345,10 +392,15 @@ func buildChatSummary(history []chatMessage) string {
 }
 
 func buildSystemInstruction(alreadyConfirmed bool) string {
-	if !alreadyConfirmed {
-		return clinicSystemPrompt
+	mapsLink := strings.TrimSpace(os.Getenv("GOOGLE_MAPS_LINK"))
+	if mapsLink == "" {
+		mapsLink = "<GOOGLE_MAPS_LINK>"
 	}
-	return clinicSystemPrompt + "\n\n[Session Status: This patient's booking is ALREADY CONFIRMED. Answer their follow-up question, reschedule request, treatment query, or FAQ directly in warm Hinglish using the conversation context. Do NOT repeat the initial greeting or emit CONFIRMED_LEAD|.]"
+	base := clinicSystemPrompt + "\nGoogle Maps Link: " + mapsLink
+	if !alreadyConfirmed {
+		return base
+	}
+	return base + "\n\n[Session Status: This patient's booking is ALREADY CONFIRMED. Answer their follow-up questions, clinic phone/address/location requests, or consultation questions naturally with full context. If they update their appointment time/day (within valid clinic hours) or cancel, prefix your reply with \"UPDATED_LEAD|\". If they ask for an invalid time outside clinic hours, do NOT output \"UPDATED_LEAD|\" or \"CONFIRMED_LEAD|\"—politely inform them of the clinic timings and ask for a valid slot.]"
 }
 
 func callGeminiForReply(history []chatMessage, alreadyConfirmed bool) (string, error) {
@@ -596,11 +648,95 @@ func sendWhatsAppText(to, bodyText string) error {
 	return nil
 }
 
-func sendLeadAlerts(patientPhone, chatSummary string) {
+type extractedLeadSummary struct {
+	Name          string `json:"name"`
+	Area          string `json:"area"`
+	DentalProblem string `json:"dental_problem"`
+	ScheduledTime string `json:"scheduled_time"`
+}
+
+func lastUserMessage(history []chatMessage) string {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == "user" && strings.TrimSpace(history[i].Text) != "" {
+			return strings.TrimSpace(history[i].Text)
+		}
+	}
+	return "Not shared"
+}
+
+func extractLeadSummaryWithGemini(history []chatMessage) string {
+	fallback := extractedLeadSummary{
+		Name:          "Not shared",
+		Area:          "Not shared",
+		DentalProblem: "Not shared",
+		ScheduledTime: "Not shared",
+	}
+
+	transcript := buildChatSummary(history)
+	reqBody := geminiRequest{
+		SystemInstruction: &geminiContent{
+			Parts: []geminiPart{{
+				Text: `Extract a 1-line JSON object from the dental clinic chat transcript with exact keys: "name", "area", "dental_problem", "scheduled_time". Use "Not shared" for any missing field. Output ONLY valid single-line JSON with no markdown or extra text.`,
+			}},
+		},
+		Contents: []geminiContent{
+			{
+				Role:  "user",
+				Parts: []geminiPart{{Text: "Chat transcript:\n" + transcript}},
+			},
+		},
+	}
+	reqBody.GenerationConfig.Temperature = 0.1
+	reqBody.GenerationConfig.MaxOutputTokens = 150
+
+	raw, err := executeGeminiWithRetry(reqBody)
+	if err != nil {
+		log.Printf("[WhatsApp Bot] Lead summary extraction failed: %v", err)
+		b, _ := json.Marshal(fallback)
+		return string(b)
+	}
+
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimPrefix(cleaned, "```json")
+	cleaned = strings.TrimPrefix(cleaned, "```")
+	cleaned = strings.TrimSuffix(cleaned, "```")
+	cleaned = strings.TrimSpace(cleaned)
+
+	var parsed extractedLeadSummary
+	if err := json.Unmarshal([]byte(cleaned), &parsed); err != nil {
+		log.Printf("[WhatsApp Bot] Lead summary JSON parse failed: %v (raw: %q)", err, raw)
+		b, _ := json.Marshal(fallback)
+		return string(b)
+	}
+
+	if strings.TrimSpace(parsed.Name) == "" {
+		parsed.Name = "Not shared"
+	}
+	if strings.TrimSpace(parsed.Area) == "" {
+		parsed.Area = "Not shared"
+	}
+	if strings.TrimSpace(parsed.DentalProblem) == "" {
+		parsed.DentalProblem = "Not shared"
+	}
+	if strings.TrimSpace(parsed.ScheduledTime) == "" {
+		parsed.ScheduledTime = "Not shared"
+	}
+
+	b, _ := json.Marshal(parsed)
+	return string(b)
+}
+
+func sendLeadAlerts(patientPhone, leadSummaryJSON, lastUserMsg string, isUpdated bool) {
+	header := "🦷 New Confirmed Dental Lead (Dr. Richa Tiwari)"
+	if isUpdated {
+		header = "🔄 UPDATED / RESCHEDULED LEAD (Dr. Richa Tiwari)"
+	}
 	alertText := fmt.Sprintf(
-		"🦷 New Confirmed Dental Lead (Dr. Richa Tiwari)\n\n📞 Patient Phone: +%s\n\n💬 Chat Summary:\n%s",
+		"%s\n\n📞 Patient Phone: +%s\n📋 Summary: %s\n💬 Last Message: %s",
+		header,
 		strings.TrimPrefix(patientPhone, "+"),
-		chatSummary,
+		leadSummaryJSON,
+		lastUserMsg,
 	)
 
 	// 1. Telegram Alert

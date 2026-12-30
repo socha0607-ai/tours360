@@ -69,12 +69,33 @@ func TestWhatsAppBot3StepAndConfirmedLeadAndFollowUp(t *testing.T) {
 			t.Fatalf("history exceeded max %d: got %d", maxHistoryMessages, len(gReq.Contents))
 		}
 
+		var sysPrompt string
+		if gReq.SystemInstruction != nil && len(gReq.SystemInstruction.Parts) > 0 {
+			sysPrompt = gReq.SystemInstruction.Parts[0].Text
+		}
+
+		// Handle lead summary extraction calls separately from chat turns.
+		if strings.Contains(sysPrompt, "Extract a 1-line JSON object") {
+			resp := map[string]interface{}{
+				"candidates": []interface{}{
+					map[string]interface{}{
+						"content": map[string]interface{}{
+							"parts": []interface{}{
+								map[string]string{"text": `{"name":"Not shared","area":"Not shared","dental_problem":"Tooth pain","scheduled_time":"5 PM"}`},
+							},
+						},
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(resp)
+			return
+		}
+
 		mu.Lock()
 		geminiCalls++
 		callNum := geminiCalls
-		if gReq.SystemInstruction != nil && len(gReq.SystemInstruction.Parts) > 0 {
-			lastSysPrompt = gReq.SystemInstruction.Parts[0].Text
-		}
+		lastSysPrompt = sysPrompt
 		mu.Unlock()
 
 		var reply string
@@ -83,8 +104,10 @@ func TestWhatsAppBot3StepAndConfirmedLeadAndFollowUp(t *testing.T) {
 			reply = "Namaste! Aapko daant mein kya takleef ho rahi hai?"
 		case 2:
 			reply = "CONFIRMED_LEAD|Ji bilkul, aapka 2-minute confirmation call shaam 5 PM ke liye schedule ho gaya hai!"
-		default:
+		case 3:
 			reply = "Ji bilkul, clinic Sunday ko 12 PM se 4 PM open rehta hai. Aap 2 PM aa sakte hain!"
+		default:
+			reply = "UPDATED_LEAD|Ji zaroor, aapka appointment Sunday 3 PM ke liye reschedule kar diya gaya hai!"
 		}
 
 		resp := map[string]interface{}{
@@ -145,6 +168,8 @@ func TestWhatsAppBot3StepAndConfirmedLeadAndFollowUp(t *testing.T) {
 	t.Setenv("TELEGRAM_BOT_TOKEN", "tg-token")
 	t.Setenv("TELEGRAM_CHAT_ID", "999999")
 	t.Setenv("ALERT_PRIMARY_WA", "") // verify default fallback to 918261098681
+	t.Setenv("GOOGLE_MAPS_LINK", "https://maps.example.com/clinic")
+	t.Setenv("WHATSAPP_CHANNEL_LINK", "https://whatsapp.com/channel/test123")
 
 	patient := "919811112222"
 
@@ -157,31 +182,51 @@ func TestWhatsAppBot3StepAndConfirmedLeadAndFollowUp(t *testing.T) {
 	// Turn 3: confirmed user asks a follow-up question -> routed through Gemini context, no duplicate alert
 	processIncomingWhatsAppMessage(patient, "Sunday timings kya hain?")
 
+	// Turn 4: confirmed user reschedules -> triggers UPDATED_LEAD| and sends updated alert
+	processIncomingWhatsAppMessage(patient, "Sunday 3 PM kar dijiye please")
+
 	mu.Lock()
 	defer mu.Unlock()
 
-	if geminiCalls != 3 {
-		t.Fatalf("expected 3 gemini calls (follow-up routed through Gemini), got %d", geminiCalls)
+	if geminiCalls != 4 {
+		t.Fatalf("expected 4 gemini calls, got %d", geminiCalls)
 	}
-	if !strings.Contains(lastSysPrompt, "ALREADY CONFIRMED") {
-		t.Fatalf("expected confirmed session context in systemInstruction on follow-up")
+	if !strings.Contains(lastSysPrompt, "ALREADY CONFIRMED") || !strings.Contains(lastSysPrompt, "UPDATED_LEAD|") {
+		t.Fatalf("expected confirmed session & UPDATED_LEAD| context in systemInstruction")
 	}
-	if len(tgSentMessages) != 1 {
-		t.Fatalf("expected 1 telegram alert, got %d", len(tgSentMessages))
+	if len(tgSentMessages) != 2 {
+		t.Fatalf("expected 2 telegram alerts (1 confirmed + 1 updated), got %d", len(tgSentMessages))
 	}
 	if !strings.Contains(tgSentMessages[0]["text"], patient) {
 		t.Fatalf("telegram alert missing patient phone: %s", tgSentMessages[0]["text"])
 	}
-	// Expected WA messages: Turn 1 reply, Turn 2 clean confirmation, Turn 2 default ALERT_PRIMARY_WA, Turn 3 Gemini follow-up = 4
-	if len(waSentMessages) != 4 {
-		t.Fatalf("expected 4 whatsapp API calls, got %d", len(waSentMessages))
+	if !strings.Contains(tgSentMessages[0]["text"], `"dental_problem":"Tooth pain"`) || !strings.Contains(tgSentMessages[0]["text"], `"name":"Not shared"`) {
+		t.Fatalf("telegram alert missing structured 1-line JSON summary: %s", tgSentMessages[0]["text"])
+	}
+	if !strings.Contains(tgSentMessages[0]["text"], "Last Message: Shaam 5 PM call kar lijiye") {
+		t.Fatalf("telegram alert missing last 1 user message: %s", tgSentMessages[0]["text"])
+	}
+	if !strings.Contains(tgSentMessages[1]["text"], "🔄 UPDATED / RESCHEDULED LEAD") || !strings.Contains(tgSentMessages[1]["text"], "Last Message: Sunday 3 PM kar dijiye please") {
+		t.Fatalf("expected updated lead header and last user message in 2nd telegram alert, got: %s", tgSentMessages[1]["text"])
+	}
+	// Expected WA messages:
+	// Turn 1 reply (1), Turn 2 confirmation + default ALERT_PRIMARY_WA (2,3), Turn 3 follow-up (4), Turn 4 updated reply + default ALERT_PRIMARY_WA (5,6) = 6
+	if len(waSentMessages) != 6 {
+		t.Fatalf("expected 6 whatsapp API calls, got %d", len(waSentMessages))
 	}
 	confirmBody := waSentMessages[1]["text"].(map[string]interface{})["body"].(string)
 	if strings.Contains(confirmBody, confirmedPrefix) {
 		t.Fatalf("patient confirmation message should not contain prefix %q, got %q", confirmedPrefix, confirmBody)
 	}
+	if !strings.Contains(confirmBody, clinicPhone) || !strings.Contains(confirmBody, "https://maps.example.com/clinic") || !strings.Contains(confirmBody, "https://whatsapp.com/channel/test123") {
+		t.Fatalf("confirmation message missing phone, maps link, or channel invite: %q", confirmBody)
+	}
 	if waSentMessages[2]["to"] != defaultAlertPrimaryWA {
 		t.Fatalf("expected default primary WA alert to %s, got %v", defaultAlertPrimaryWA, waSentMessages[2]["to"])
+	}
+	updatedBody := waSentMessages[4]["text"].(map[string]interface{})["body"].(string)
+	if strings.Contains(updatedBody, updatedPrefix) {
+		t.Fatalf("patient updated message should not contain prefix %q, got %q", updatedPrefix, updatedBody)
 	}
 }
 
