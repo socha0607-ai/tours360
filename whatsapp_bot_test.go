@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func resetBotStateForTest() {
@@ -32,7 +33,6 @@ func TestHandleHealth(t *testing.T) {
 func TestHandleWhatsAppVerify(t *testing.T) {
 	t.Setenv("WHATSAPP_VERIFY_TOKEN", "my_secret_token")
 
-	// Valid verification
 	req := httptest.NewRequest(http.MethodGet, "/whatsapp-webhook?hub.mode=subscribe&hub.verify_token=my_secret_token&hub.challenge=123456", nil)
 	rec := httptest.NewRecorder()
 	handleWhatsAppWebhook(rec, req)
@@ -40,7 +40,6 @@ func TestHandleWhatsAppVerify(t *testing.T) {
 		t.Fatalf("expected 200 and challenge '123456', got %d %q", rec.Code, rec.Body.String())
 	}
 
-	// Invalid token
 	reqBad := httptest.NewRequest(http.MethodGet, "/whatsapp-webhook?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=123456", nil)
 	recBad := httptest.NewRecorder()
 	handleWhatsAppWebhook(recBad, reqBad)
@@ -49,23 +48,18 @@ func TestHandleWhatsAppVerify(t *testing.T) {
 	}
 }
 
-func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
+func TestWhatsAppBot3StepAndConfirmedLeadAndFollowUp(t *testing.T) {
 	resetBotStateForTest()
 
 	var (
 		mu             sync.Mutex
 		geminiCalls    int
+		lastSysPrompt  string
 		waSentMessages []map[string]interface{}
 		tgSentMessages []map[string]string
 	)
 
-	// Mock Gemini server
 	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		geminiCalls++
-		callNum := geminiCalls
-		mu.Unlock()
-
 		bodyBytes, _ := io.ReadAll(r.Body)
 		var gReq geminiRequest
 		if err := json.Unmarshal(bodyBytes, &gReq); err != nil {
@@ -75,9 +69,22 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 			t.Fatalf("history exceeded max %d: got %d", maxHistoryMessages, len(gReq.Contents))
 		}
 
-		reply := "Namaste! Aapko daant mein kya takleef ho rahi hai?"
-		if callNum == 2 {
+		mu.Lock()
+		geminiCalls++
+		callNum := geminiCalls
+		if gReq.SystemInstruction != nil && len(gReq.SystemInstruction.Parts) > 0 {
+			lastSysPrompt = gReq.SystemInstruction.Parts[0].Text
+		}
+		mu.Unlock()
+
+		var reply string
+		switch callNum {
+		case 1:
+			reply = "Namaste! Aapko daant mein kya takleef ho rahi hai?"
+		case 2:
 			reply = "CONFIRMED_LEAD|Ji bilkul, aapka 2-minute confirmation call shaam 5 PM ke liye schedule ho gaya hai!"
+		default:
+			reply = "Ji bilkul, clinic Sunday ko 12 PM se 4 PM open rehta hai. Aap 2 PM aa sakte hain!"
 		}
 
 		resp := map[string]interface{}{
@@ -96,7 +103,6 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 	}))
 	defer geminiSrv.Close()
 
-	// Mock WhatsApp Graph API server
 	waSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodyBytes, _ := io.ReadAll(r.Body)
 		var msg map[string]interface{}
@@ -109,7 +115,6 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 	}))
 	defer waSrv.Close()
 
-	// Mock Telegram API server
 	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodyBytes, _ := io.ReadAll(r.Body)
 		var msg map[string]string
@@ -139,7 +144,7 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 	t.Setenv("WHATSAPP_PHONE_NUMBER_ID", "123456789")
 	t.Setenv("TELEGRAM_BOT_TOKEN", "tg-token")
 	t.Setenv("TELEGRAM_CHAT_ID", "999999")
-	t.Setenv("ALERT_PRIMARY_WA", "919800000000")
+	t.Setenv("ALERT_PRIMARY_WA", "") // verify default fallback to 918261098681
 
 	patient := "919811112222"
 
@@ -149,14 +154,17 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 	// Turn 2: patient gives preferred time -> triggers CONFIRMED_LEAD|
 	processIncomingWhatsAppMessage(patient, "Shaam 5 PM call kar lijiye")
 
-	// Turn 3: confirmed user sends another message -> should NOT call Gemini or send Telegram alert again
-	processIncomingWhatsAppMessage(patient, "Thank you")
+	// Turn 3: confirmed user asks a follow-up question -> routed through Gemini context, no duplicate alert
+	processIncomingWhatsAppMessage(patient, "Sunday timings kya hain?")
 
 	mu.Lock()
 	defer mu.Unlock()
 
-	if geminiCalls != 2 {
-		t.Fatalf("expected 2 gemini calls (3rd should be skipped after confirmation), got %d", geminiCalls)
+	if geminiCalls != 3 {
+		t.Fatalf("expected 3 gemini calls (follow-up routed through Gemini), got %d", geminiCalls)
+	}
+	if !strings.Contains(lastSysPrompt, "ALREADY CONFIRMED") {
+		t.Fatalf("expected confirmed session context in systemInstruction on follow-up")
 	}
 	if len(tgSentMessages) != 1 {
 		t.Fatalf("expected 1 telegram alert, got %d", len(tgSentMessages))
@@ -164,7 +172,7 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 	if !strings.Contains(tgSentMessages[0]["text"], patient) {
 		t.Fatalf("telegram alert missing patient phone: %s", tgSentMessages[0]["text"])
 	}
-	// Expected WA messages: Turn 1 reply, Turn 2 clean confirmation, Turn 2 ALERT_PRIMARY_WA, Turn 3 static confirmed note = 4
+	// Expected WA messages: Turn 1 reply, Turn 2 clean confirmation, Turn 2 default ALERT_PRIMARY_WA, Turn 3 Gemini follow-up = 4
 	if len(waSentMessages) != 4 {
 		t.Fatalf("expected 4 whatsapp API calls, got %d", len(waSentMessages))
 	}
@@ -172,8 +180,137 @@ func TestWhatsAppBot3StepAndConfirmedLead(t *testing.T) {
 	if strings.Contains(confirmBody, confirmedPrefix) {
 		t.Fatalf("patient confirmation message should not contain prefix %q, got %q", confirmedPrefix, confirmBody)
 	}
-	if waSentMessages[2]["to"] != "919800000000" {
-		t.Fatalf("expected primary WA alert to 919800000000, got %v", waSentMessages[2]["to"])
+	if waSentMessages[2]["to"] != defaultAlertPrimaryWA {
+		t.Fatalf("expected default primary WA alert to %s, got %v", defaultAlertPrimaryWA, waSentMessages[2]["to"])
+	}
+}
+
+func TestGeminiRetryOn429(t *testing.T) {
+	origBackoff := geminiRetryBackoff
+	geminiRetryBackoff = []time.Duration{1 * time.Millisecond, 1 * time.Millisecond}
+	defer func() { geminiRetryBackoff = origBackoff }()
+
+	var attempts int
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts < 3 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"Retry succeeded"}]}}]}`))
+	}))
+	defer geminiSrv.Close()
+
+	origGemini := geminiEndpointBase
+	geminiEndpointBase = geminiSrv.URL
+	defer func() { geminiEndpointBase = origGemini }()
+
+	t.Setenv("GEMINI_API_KEY", "test-key")
+
+	reply, err := callGeminiForReply([]chatMessage{{Role: "user", Text: "Hi"}}, false)
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got error: %v", err)
+	}
+	if reply != "Retry succeeded" {
+		t.Fatalf("unexpected reply: %q", reply)
+	}
+	if attempts != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts)
+	}
+}
+
+func TestWhatsAppImageHandling(t *testing.T) {
+	resetBotStateForTest()
+
+	var (
+		mu             sync.Mutex
+		sawInlineImage bool
+		waSentMessages []map[string]interface{}
+	)
+
+	var waSrv *httptest.Server
+	waSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/media-123":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]string{
+				"url":       waSrv.URL + "/download/media-123",
+				"mime_type": "image/jpeg",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/download/media-123":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Write([]byte("fake-jpeg-bytes"))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			bodyBytes, _ := io.ReadAll(r.Body)
+			var msg map[string]interface{}
+			_ = json.Unmarshal(bodyBytes, &msg)
+			mu.Lock()
+			waSentMessages = append(waSentMessages, msg)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"messages":[{"id":"wamid.img1"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer waSrv.Close()
+
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		var gReq geminiRequest
+		if err := json.Unmarshal(bodyBytes, &gReq); err != nil {
+			t.Fatalf("bad gemini request: %v", err)
+		}
+		for _, c := range gReq.Contents {
+			for _, p := range c.Parts {
+				if p.InlineData != nil && p.InlineData.MimeType == "image/jpeg" && p.InlineData.Data != "" {
+					mu.Lock()
+					sawInlineImage = true
+					mu.Unlock()
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"Photo dekh li hai! Dr. Richa checkup ke baad exact advice dengi. Call ke liye kaunsa time sahi rahega?"}]}}]}`))
+	}))
+	defer geminiSrv.Close()
+
+	origGemini := geminiEndpointBase
+	origWA := waGraphAPIBase
+	geminiEndpointBase = geminiSrv.URL
+	waGraphAPIBase = waSrv.URL
+	defer func() {
+		geminiEndpointBase = origGemini
+		waGraphAPIBase = origWA
+	}()
+
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	t.Setenv("WHATSAPP_TOKEN", "test-wa-token")
+	t.Setenv("WHATSAPP_PHONE_NUMBER_ID", "123456789")
+
+	patient := "919877776666"
+	processIncomingWhatsAppImage(patient, "media-123", "image/jpeg", "Mera front tooth")
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if !sawInlineImage {
+		t.Fatalf("expected Gemini multimodal request with inlineData image")
+	}
+	if len(waSentMessages) != 1 {
+		t.Fatalf("expected 1 WhatsApp reply, got %d", len(waSentMessages))
+	}
+
+	waSessionsMu.Lock()
+	sess := waSessions[patient]
+	waSessionsMu.Unlock()
+	if sess == nil || len(sess.History) != 2 {
+		t.Fatalf("expected 2 history entries (image context + model reply), got %+v", sess)
+	}
+	if !strings.Contains(sess.History[0].Text, "Mera front tooth") {
+		t.Fatalf("expected caption in session history, got %q", sess.History[0].Text)
 	}
 }
 
